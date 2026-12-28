@@ -1,42 +1,40 @@
-import type { Metadata } from "next";
-import { IBM_Plex_Mono, Newsreader, Outfit } from "next/font/google";
-import { Footer } from "@/components/footer";
-import { Header } from "@/components/header";
+import type { Metadata, Viewport } from "next";
+import { Geist, Geist_Mono } from "next/font/google";
 import { getConfig } from "@/lib/config";
 import "./globals.css";
 
-const sans = Outfit({ subsets: ["latin"], variable: "--font-outfit" });
-const serif = Newsreader({ subsets: ["latin"], variable: "--font-newsreader" });
-const mono = IBM_Plex_Mono({ subsets: ["latin"], weight: ["400", "500"], variable: "--font-plex" });
+const sans = Geist({ subsets: ["latin"], variable: "--font-geist" });
+const mono = Geist_Mono({ subsets: ["latin"], variable: "--font-geist-mono" });
 
-const siteUrl = getConfig().siteUrl.replace(/\/$/, "");
+const siteUrl = getConfig().siteUrl;
 
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
-  alternates: { canonical: siteUrl },
   title: {
-    default: "APIProof — task success for OpenAPI",
+    default: "APIProof: regression tests for how AI agents use your API",
     template: "%s · APIProof",
   },
   description:
-    "APIProof tests whether an AI agent can complete tasks against your OpenAPI spec. It is not a linter. Paste a spec, name the tasks, and share the report.",
+    "APIProof runs real AI agents against a stateful mock of your OpenAPI spec, scores whether they finish multi-step tasks, and fails your CI when a spec change makes agents worse.",
   openGraph: {
-    title: "APIProof — can an agent actually use your API?",
-    description: "Run tasks against a mock of your OpenAPI spec and see whether the agent finished the job.",
+    title: "APIProof: regression tests for how AI agents use your API",
+    description: "Multi-step agent task success for OpenAPI, across Claude, GPT and Gemini, on every pull request.",
     type: "website",
     url: siteUrl,
-    images: [{ url: `${siteUrl}/opengraph-image`, width: 1200, height: 630, alt: "APIProof" }],
   },
+};
+
+export const viewport: Viewport = {
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#fbfbfc" },
+    { media: "(prefers-color-scheme: dark)", color: "#0c0c0f" },
+  ],
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={`${sans.variable} ${serif.variable} ${mono.variable}`}>
-      <body className="min-h-screen font-sans text-ink antialiased">
-        <Header />
-        <main>{children}</main>
-        <Footer />
-      </body>
+    <html lang="en" className={`${sans.variable} ${mono.variable}`}>
+      <body className="min-h-screen font-sans antialiased">{children}</body>
     </html>
   );
 }

@@ -175,10 +175,21 @@ export type ModelSummary = {
   avgLatencyMs: number | null;
 };
 
+export type LintSeverity = "high" | "medium" | "low";
+
+export type LintFinding = {
+  rule: string;
+  severity: LintSeverity;
+  method: string;
+  path: string;
+  message: string;
+};
+
 export type PublicReport = {
   run: {
     id: string;
     createdAt: string;
+    completedAt: string | null;
     specTitle: string;
     specVersion: string;
     openapi: string;
@@ -190,15 +201,22 @@ export type PublicReport = {
     notice: string | null;
     providerMode: "live" | "stub" | "partial";
     cached: boolean;
+    projectId: string | null;
+    trigger: string;
+    label: string | null;
+    shared: boolean;
   };
   results: PublicResult[];
-  summary: { models: ModelSummary[] };
+  summary: { models: ModelSummary[]; passRate: number | null; passed: number; scored: number; total: number };
+  lint: LintFinding[];
 };
+
+export type ProviderKind = "anthropic" | "openai" | "gemini" | "groq" | "stub";
 
 export type ProviderInfo = {
   id: string;
   label: string;
-  kind: "groq" | "gemini" | "stub";
+  kind: ProviderKind;
+  model: string;
+  source: "workspace" | "platform" | "stub";
 };
-
-export type StorageMode = "memory" | "postgres";

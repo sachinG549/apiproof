@@ -1,21 +1,22 @@
 import { NextResponse } from "next/server";
-import { respond } from "@/lib/http";
-import { listProviders } from "@/lib/agent/providers";
+import { readJson, sessionRoute } from "@/lib/http";
+import { resolveProviders } from "@/lib/agent/providers";
 import { parseSpec } from "@/lib/spec/parse";
 import { suggestTasks } from "@/lib/tasks/suggest";
 import { UserError } from "@/lib/errors";
+import { loadWorkspaceKeys } from "@/lib/workspace";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
-  return respond(async () => {
-    const body = (await request.json()) as { specText?: string };
-    if (!body.specText?.trim()) throw new UserError("Validate a spec before asking for tasks.");
+  return sessionRoute(request, async (session, handle) => {
+    const body = await readJson<{ specText?: string }>(request);
+    if (!body.specText?.trim()) throw new UserError("Add a spec before asking for task suggestions.");
     const spec = parseSpec(body.specText);
-    const provider = listProviders().find((item) => item.kind !== "stub");
-    const suggested = await suggestTasks(spec, provider);
-    return NextResponse.json(suggested);
+    const providers = resolveProviders({ workspaceKeys: await loadWorkspaceKeys(handle, session.membership.workspace.id) });
+    const provider = providers.find((item) => item.kind !== "stub");
+    return NextResponse.json(await suggestTasks(spec, provider));
   });
 }

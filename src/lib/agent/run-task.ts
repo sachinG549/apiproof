@@ -84,6 +84,7 @@ export async function runTask(input: {
         content: completion.content,
         toolCalls: completion.toolCalls,
         geminiParts: completion.geminiParts,
+        anthropicContent: completion.anthropicContent,
       });
       for (const call of completion.toolCalls) {
         const tool = tools.find((item) => item.name === call.name);

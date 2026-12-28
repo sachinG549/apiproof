@@ -1,46 +1,69 @@
-import { getConfig } from "@/lib/config";
+import { getConfig, planFor } from "@/lib/config";
 import { UserError } from "@/lib/errors";
-import type { ResultRecord, RunRecord, Store } from "@/lib/db/store";
-import { getStore } from "@/lib/db";
-import { planTask } from "@/lib/agent/plan";
-import { listProviders, providerNotice, type LlmProvider } from "@/lib/agent/providers";
+import { getStore, type ResultRecord, type RunRecord, type RunTrigger, type Store } from "@/lib/db/store";
+import { providerNotice, resolveProviders, type LlmProvider } from "@/lib/agent/providers";
 import { runTask } from "@/lib/agent/run-task";
+import { lintSpec } from "@/lib/lint/rules";
 import { freezeSpec } from "@/lib/spec/compact";
 import { parseSpec } from "@/lib/spec/parse";
 import { limitOperations } from "@/lib/spec/trim";
-import type { ParsedSpec, PublicReport, TaskRunResult } from "@/lib/types";
-import { dayKey, hashIp, newId, sha256, stableStringify } from "@/lib/util";
+import type { ModelSummary, ParsedSpec, PublicReport, TaskRunResult } from "@/lib/types";
+import { dayKey, newId, sha256, stableStringify } from "@/lib/util";
+import { getWorkspace, loadWorkspaceKeys, runsThisMonth } from "@/lib/workspace";
 
 /** Bump when scoring or the tool payload changes, so old reports are not reused. */
-export const SCORING_VERSION = "2026-11-28-tools-v3";
+export const SCORING_VERSION = "2026-12-28-product-v1";
 
-export async function createRun(input: {
+export type CreateRunInput = {
   specText: string;
   tasks: string[];
-  ip?: string;
+  workspaceId: string;
+  projectId?: string | null;
+  userId?: string | null;
+  trigger?: RunTrigger;
+  label?: string | null;
+  /** Provider ids the project selected. Empty means every configured one. */
+  models?: string[];
   store?: Store;
   providers?: LlmProvider[];
-  skipRateLimit?: boolean;
+  skipQuota?: boolean;
   bypassCache?: boolean;
-  noticeExtra?: string;
-  cacheKey?: string;
-}): Promise<{ id: string; cached: boolean }> {
+};
+
+export async function createRun(input: CreateRunInput): Promise<{ id: string; cached: boolean }> {
   const config = getConfig();
   if (input.specText.length > config.maxSpecBytes) {
-    throw new UserError(`That spec is larger than the ${config.maxSpecBytes} byte limit.`);
+    throw new UserError(`That spec is larger than the ${Math.round(config.maxSpecBytes / 1000)} KB limit.`, 413);
   }
-  const tasks = normalizeTasks(input.tasks);
-  const parsed = freezeSpec(limitOperations(parseSpec(input.specText), tasks, config.maxOperations));
-  const providers = input.providers?.length ? input.providers : listProviders();
+  const store = input.store || (await getStore());
+  const workspace = await getWorkspace(store.handle, input.workspaceId);
+  if (!workspace) throw new UserError("That workspace does not exist.", 404);
+  const plan = planFor(workspace.plan);
+  const tasks = normalizeTasks(input.tasks, plan.maxTasks);
+  const limited = limitOperations(parseSpec(input.specText), tasks, config.maxOperations);
+  const lint = lintSpec(limited);
+  const parsed = freezeSpec(limited);
+
+  const providers =
+    input.providers?.length
+      ? input.providers
+      : resolveProviders({ workspaceKeys: await loadWorkspaceKeys(store.handle, input.workspaceId), selected: input.models });
   if (!providers.length) {
-    throw new UserError("Add GROQ_API_KEY or GEMINI_API_KEY before starting a run. APIProof does not call real third-party APIs, but it does need a model to attempt the tasks.");
+    throw new UserError(
+      input.models?.length
+        ? "None of the models this project selected have a key. Add one in Settings → Model keys, or change the project's models."
+        : "No model is configured. Add a model API key in Settings → Model keys.",
+      400,
+    );
   }
-  const store = input.store || getStore();
-  const cacheKey = input.cacheKey || sha256(
+
+  const cacheKey = sha256(
     [
       SCORING_VERSION,
+      input.workspaceId,
+      input.projectId || "",
       stableStringify(parsed.document),
-      tasks.map((task) => task.trim().replace(/\s+/g, " ").toLowerCase()).join("\n"),
+      tasks.map((task) => task.replace(/\s+/g, " ").toLowerCase()).join("\n"),
       providers.map((provider) => `${provider.id}:${provider.model}`).sort().join(","),
     ].join("\n---\n"),
   );
@@ -48,12 +71,22 @@ export async function createRun(input: {
     const cached = await store.findCached(cacheKey);
     if (cached && (await cacheIsUsable(store, cached.id))) return { id: cached.id, cached: true };
   }
-  if (!input.skipRateLimit) {
-    await enforceRateLimit(store, input.ip || "local");
+
+  if (!input.skipQuota) {
+    const used = await runsThisMonth(store.handle, input.workspaceId);
+    if (used >= plan.monthlyRuns) {
+      throw new UserError(`This workspace has used all ${plan.monthlyRuns} runs in the ${plan.name} plan this month. Contact us to raise the limit.`, 429);
+    }
+    if (providers.some((provider) => provider.source === "platform")) {
+      const global = await store.bumpRate("global", dayKey());
+      if (global > config.rateLimitGlobal) {
+        throw new UserError("Shared model capacity is used up for today. Add your own model key in Settings to keep running.", 429);
+      }
+    }
   }
+
   const id = newId();
-  const notice = [providerNotice(providers), parsed.trimNote, input.noticeExtra].filter(Boolean).join(" ");
-  const providerMode = modeFor(providers);
+  const notice = [providerNotice(providers), parsed.trimNote].filter(Boolean).join(" ");
   const run: RunRecord = {
     id,
     createdAt: new Date().toISOString(),
@@ -68,13 +101,21 @@ export async function createRun(input: {
     tasks,
     status: "pending",
     cacheKey,
-    ipHash: input.ip ? hashIp(input.ip, config.rateLimitSalt) : null,
+    ipHash: null,
     notice: notice || null,
-    providerMode,
+    providerMode: providers.some((provider) => provider.kind === "stub") ? "stub" : "live",
     error: null,
+    workspaceId: input.workspaceId,
+    projectId: input.projectId || null,
+    createdBy: input.userId || null,
+    trigger: input.trigger || "web",
+    label: input.label?.trim().slice(0, 120) || null,
+    shareToken: null,
+    lint,
+    completedAt: null,
   };
   const results: ResultRecord[] = [];
-  providers.forEach((provider) => {
+  for (const provider of providers) {
     tasks.forEach((task, taskIndex) => {
       results.push({
         id: newId(),
@@ -98,50 +139,42 @@ export async function createRun(input: {
         startedAt: null,
       });
     });
-  });
+  }
   await store.createRun(run, results);
   return { id, cached: false };
 }
 
-export async function advanceRun(id: string, store: Store = getStore(), providers?: LlmProvider[]): Promise<PublicReport> {
-  const run = await store.getRun(id);
+/** Scores one pending task per model. Callers poll this until the run completes. */
+export async function advanceRun(id: string, store?: Store, providers?: LlmProvider[]): Promise<PublicReport> {
+  const db = store || (await getStore());
+  const run = await db.getRun(id);
   if (!run) throw new UserError("That run does not exist.", 404);
-  if (run.status === "complete" || run.status === "error") return toReport(run, await store.listResults(id), false);
-  await store.reclaimStale(id, 120_000);
-  await store.markRun(id, "running");
-  const available = providers || listProviders();
+  if (run.status === "complete" || run.status === "error") return toReport(run, await db.listResults(id));
+  await db.reclaimStale(id, 120_000);
+  if (run.status === "pending") await db.markRun(id, "running");
+  const available = providers || resolveProviders({ workspaceKeys: await loadWorkspaceKeys(db.handle, run.workspaceId) });
   const byId = new Map(available.map((provider) => [provider.id, provider]));
   const claimed: ResultRecord[] = [];
-  const modelIds = [...new Set((await store.listResults(id)).map((result) => result.modelId))];
+  const modelIds = [...new Set((await db.listResults(id)).map((result) => result.modelId))];
   for (const modelId of modelIds) {
-    const next = await store.claimNext(id, modelId);
-    if (next) claimed.push(next);
-  }
-  if (!claimed.length) {
-    const next = await store.claimNext(id);
+    const next = await db.claimNext(id, modelId);
     if (next) claimed.push(next);
   }
   const spec = parseSpec(run.specJson);
-  await Promise.all(claimed.map((result) => executeClaim(store, spec, result, byId.get(result.modelId))));
-  const results = await store.listResults(id);
-  const finished = results.every((result) => result.status === "done" || result.status === "error");
-  if (finished) await store.markRun(id, "complete");
-  const fresh = await store.getRun(id);
-  return toReport(fresh || run, results, false);
+  await Promise.all(claimed.map((result) => executeClaim(db, spec, result, byId.get(result.modelId))));
+  const results = await db.listResults(id);
+  if (results.every((result) => result.status === "done" || result.status === "error")) await db.markRun(id, "complete");
+  const fresh = await db.getRun(id);
+  return toReport(fresh || run, results);
 }
 
-async function executeClaim(
-  store: Store,
-  spec: ParsedSpec,
-  result: ResultRecord,
-  provider?: LlmProvider,
-): Promise<void> {
+async function executeClaim(store: Store, spec: ParsedSpec, result: ResultRecord, provider?: LlmProvider): Promise<void> {
   if (!provider) {
     await store.saveResult(result.id, {
       status: "error",
       passed: null,
-      explanation: `${result.modelLabel} is no longer configured, so this task was not scored.`,
-      error: "Provider unavailable",
+      explanation: `${result.modelLabel} no longer has a key in this workspace, so this task was not scored.`,
+      error: "Model key removed",
       checkSource: "unscored",
     });
     return;
@@ -164,59 +197,21 @@ async function executeClaim(
   });
 }
 
-export async function getReport(id: string, store: Store = getStore()): Promise<PublicReport | null> {
-  const run = await store.getRun(id);
+export async function getReport(id: string, store?: Store): Promise<{ run: RunRecord; report: PublicReport } | null> {
+  const db = store || (await getStore());
+  const run = await db.getRun(id);
   if (!run) return null;
-  const results = await store.listResults(id);
-  return toReport(run, results, false);
+  return { run, report: toReport(run, await db.listResults(id)) };
 }
 
-export async function saveFeedback(input: {
-  runId: string;
-  useful: boolean;
-  comment?: string;
-  store?: Store;
-}): Promise<void> {
-  const store = input.store || getStore();
-  const run = await store.getRun(input.runId);
-  if (!run) throw new UserError("That run does not exist.", 404);
-  const comment = (input.comment || "").trim().slice(0, 1000);
-  await store.addFeedback({
-    id: newId(),
-    runId: input.runId,
-    useful: input.useful,
-    comment: comment || null,
-    createdAt: new Date().toISOString(),
-  });
-}
-
-export function normalizeTasks(tasks: unknown): string[] {
+export function normalizeTasks(tasks: unknown, maxTasks: number): string[] {
   const config = getConfig();
-  if (!Array.isArray(tasks)) throw new UserError(`Add between ${config.minTasks} and ${config.maxTasks} tasks.`);
+  if (!Array.isArray(tasks)) throw new UserError("Add at least one task.");
   const clean = tasks.map((task) => String(task ?? "").trim()).filter(Boolean);
-  if (clean.length < config.minTasks || clean.length > config.maxTasks) {
-    throw new UserError(`Add between ${config.minTasks} and ${config.maxTasks} tasks.`);
-  }
-  if (clean.some((task) => task.length > config.maxTaskChars)) {
-    throw new UserError(`Each task must be ${config.maxTaskChars} characters or fewer.`);
-  }
+  if (clean.length < config.minTasks) throw new UserError("Add at least one task before running.");
+  if (clean.length > maxTasks) throw new UserError(`Your plan allows up to ${maxTasks} tasks per run.`);
+  if (clean.some((task) => task.length > config.maxTaskChars)) throw new UserError(`Each task must be ${config.maxTaskChars} characters or fewer.`);
   return clean;
-}
-
-async function enforceRateLimit(store: Store, ip: string): Promise<void> {
-  const config = getConfig();
-  const day = dayKey();
-  const globalCount = await store.bumpRate("global", day);
-  if (globalCount > config.rateLimitGlobal) {
-    throw new UserError(
-      `The public daily limit of ${config.rateLimitGlobal} runs has been reached. Try again tomorrow.`,
-      429,
-    );
-  }
-  const ipCount = await store.bumpRate(`ip:${hashIp(ip, config.rateLimitSalt)}`, day);
-  if (ipCount > config.rateLimitPerIp) {
-    throw new UserError(`This network has used its ${config.rateLimitPerIp} runs for today. Try again tomorrow.`, 429);
-  }
 }
 
 async function cacheIsUsable(store: Store, runId: string): Promise<boolean> {
@@ -224,19 +219,15 @@ async function cacheIsUsable(store: Store, runId: string): Promise<boolean> {
   return results.length > 0 && results.every((result) => result.status === "done" && result.passed !== null);
 }
 
-function modeFor(providers: LlmProvider[]): RunRecord["providerMode"] {
-  const kinds = new Set(providers.map((provider) => provider.kind));
-  if (kinds.size === 1 && kinds.has("stub")) return "stub";
-  if (kinds.has("stub")) return "partial";
-  return "live";
-}
-
-export function toReport(run: RunRecord, results: ResultRecord[], cached: boolean): PublicReport {
+export function toReport(run: RunRecord, results: ResultRecord[], cached = false): PublicReport {
   const models = [...new Map(results.map((result) => [result.modelId, result.modelLabel])).entries()];
+  const scored = results.filter((result) => result.passed != null);
+  const passed = scored.filter((result) => result.passed).length;
   return {
     run: {
       id: run.id,
       createdAt: run.createdAt,
+      completedAt: run.completedAt,
       specTitle: run.specTitle,
       specVersion: run.specVersion,
       openapi: run.openapi,
@@ -248,6 +239,10 @@ export function toReport(run: RunRecord, results: ResultRecord[], cached: boolea
       notice: run.notice,
       providerMode: run.providerMode,
       cached,
+      projectId: run.projectId,
+      trigger: run.trigger,
+      label: run.label,
+      shared: Boolean(run.shareToken),
     },
     results: results.map((result) => ({
       id: result.id,
@@ -269,12 +264,17 @@ export function toReport(run: RunRecord, results: ResultRecord[], cached: boolea
       error: result.error,
     })),
     summary: {
-      models: models.map(([modelId, modelLabel]) => summarize(modelId, modelLabel, results)),
+      models: models.map(([modelId, label]) => summarize(modelId, label, results)),
+      passRate: scored.length ? Math.round((passed / scored.length) * 100) : null,
+      passed,
+      scored: scored.length,
+      total: results.length,
     },
+    lint: run.lint || [],
   };
 }
 
-function summarize(modelId: string, fallbackLabel: string, results: ResultRecord[]): PublicReport["summary"]["models"][number] {
+function summarize(modelId: string, fallbackLabel: string, results: ResultRecord[]): ModelSummary {
   const rows = results.filter((result) => result.modelId === modelId);
   const scored = rows.filter((result) => result.passed != null);
   const latencies = rows.map((result) => result.latencyMs).filter((value): value is number => value != null);
@@ -289,8 +289,4 @@ function summarize(modelId: string, fallbackLabel: string, results: ResultRecord
     completionTokens: rows.reduce((sum, result) => sum + (result.completionTokens || 0), 0),
     avgLatencyMs: latencies.length ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length) : null,
   };
-}
-
-export function explainPlan(spec: ParsedSpec, task: string): ReturnType<typeof planTask> {
-  return planTask(task, spec.operations);
 }
