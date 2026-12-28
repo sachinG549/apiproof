@@ -2,6 +2,8 @@
 
 **Regression tests for how AI agents use your API.**
 
+**Live:** [https://apiproof-xi.vercel.app](https://apiproof-xi.vercel.app)
+
 APIProof gives your OpenAPI operations to Claude, GPT, Gemini and Groq-hosted models as tools and has them complete multi-step tasks against a stateful mock of your API. It scores each attempt from the call log, names the operation that caused each failure and the spec change most likely to fix it, and fails your CI when a spec change makes agents worse.
 
 - **Behavioral, not a linter.** Agent-readiness scores count missing descriptions. APIProof checks whether agents actually finished the job: the right operations, success statuses, literals from the task, and ids carried between calls.
