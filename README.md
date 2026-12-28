@@ -9,8 +9,6 @@ APIProof gives your OpenAPI operations to Claude, GPT, Gemini and Groq-hosted mo
 - **CI-native.** A REST API, workspace tokens, and a zero-dependency CLI that writes a GitHub job summary and exits non-zero on regressions.
 - **Private by default.** Workspaces, encrypted bring-your-own model keys, and revocable share links.
 
-See [docs/POSTMORTEM.md](docs/POSTMORTEM.md) for why v1 looks the way it does.
-
 ## How a run works
 
 ```mermaid
