@@ -52,7 +52,7 @@ export function ReportView({
             <StatusBadge status={report.run.status} />
           </div>
           <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-muted">
-            <span>{new Date(report.run.createdAt).toLocaleString()}</span>
+            <span>{new Date(report.run.createdAt).toLocaleString("en-US", { timeZone: "UTC", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" })} UTC</span>
             <span>{report.run.operationCount} operations</span>
             <span>{report.run.tasks.length} tasks × {models.length} {models.length === 1 ? "model" : "models"}</span>
             <span className="capitalize">{report.run.trigger === "ci" ? "CI" : report.run.trigger}</span>

@@ -7,14 +7,14 @@ import { toReport } from "@/lib/runs/service";
 import type { PublicReport } from "@/lib/types";
 
 /** The JSON shape the CLI and REST clients read. Stable: add fields, don't rename them. */
-export async function runForApi(handle: DbHandle, run: RunRecord, report: PublicReport, threshold: number | null) {
+export async function runForApi(handle: DbHandle, run: RunRecord, report: PublicReport, threshold: number | null, baselineRef?: string | null) {
   const siteUrl = getConfig().siteUrl;
   const done = report.results.filter((result) => result.status === "done" || result.status === "error").length;
   const complete = report.run.status === "complete" || report.run.status === "error";
   let baseline: { id: string; passRate: number | null; label: string | null; createdAt: string } | null = null;
   let changes: ReturnType<typeof compareReports> | null = null;
   if (complete) {
-    const previous = await previousRun(handle, run);
+    const previous = await previousRun(handle, run, baselineRef);
     if (previous) {
       const previousReport = toReport(previous, await createStore(handle).listResults(previous.id));
       baseline = { id: previous.id, passRate: previousReport.summary.passRate, label: previous.label, createdAt: previous.createdAt };

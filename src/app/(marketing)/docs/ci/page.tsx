@@ -46,7 +46,7 @@ jobs:
           node apiproof.mjs run --spec openapi.yaml --fail-on-regression`}
       />
       <p>
-        Runs on <code>main</code> become the baseline for the next pull request. With <code>--fail-on-regression</code>, the job fails when any task that passed in the previous run fails now, even if the overall pass rate is still above the threshold.
+        Runs on <code>main</code> are labelled <code>main · &lt;sha&gt;</code>. On a pull request, the CLI compares with the latest run on the PR's target branch (<code>GITHUB_BASE_REF</code>), so two open pull requests are never compared with each other. With <code>--fail-on-regression</code>, the job fails when any task that passed in that baseline fails now, even if the overall pass rate is still above the threshold.
       </p>
 
       <h2>Commands</h2>
@@ -62,6 +62,7 @@ node apiproof.mjs projects`}
         <li><code>--spec</code>: the document to test. Without it, the project's saved spec or spec URL is used.</li>
         <li><code>--label</code>: shown in reports and history. In GitHub Actions it defaults to the PR number, branch and short SHA.</li>
         <li><code>--threshold</code>: overrides the project's pass-rate threshold for this run.</li>
+        <li><code>--baseline</code>: the branch to compare with. It defaults to the pull request's target branch, and otherwise to the previous completed run of the project.</li>
         <li><code>--json</code>: prints the full result, including a <code>gate</code> object with the pass/fail reasons.</li>
       </ul>
       <p>Exit codes: <code>0</code> passed, <code>1</code> failed the gate, <code>2</code> usage, authentication or network error.</p>

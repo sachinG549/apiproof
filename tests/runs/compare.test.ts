@@ -135,3 +135,36 @@ describe("CI flow", () => {
     }
   });
 });
+
+describe("baseline by branch", () => {
+  it("compares a pull request with the target branch, not with another open pull request", async () => {
+    const { handle, store, userId, workspaceId } = await testContext();
+    const { previousRun } = await import("@/lib/runs/access");
+    const { createRun } = await import("@/lib/runs/service");
+    const specText = readFileSync(path.join(process.cwd(), "src/data/templates/petstore.json"), "utf8");
+    const project = await createProject(handle, workspaceId, userId, { name: "P", specText, tasks: ["Find pets whose status is available."] }, "free");
+    const provider = createScriptedProvider({ id: "stub" });
+    const make = async (label: string, version: string) => {
+      const created = await createRun({
+        specText: specText.replace('"version":"', `"version":"${version}-`),
+        tasks: project.tasks,
+        workspaceId,
+        projectId: project.id,
+        label,
+        providers: [provider],
+        store,
+        skipQuota: true,
+      });
+      let report = await advanceRun(created.id, store, [provider]);
+      while (report.run.status !== "complete") report = await advanceRun(created.id, store, [provider]);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return (await store.getRun(created.id))!;
+    };
+    const main = await make("main · 1111111", "a");
+    await make("PR #1 · feature-a · 2222222", "b");
+    const second = await make("PR #2 · feature-b · 3333333", "c");
+    expect((await previousRun(handle, second, "main"))?.id).toBe(main.id);
+    expect((await previousRun(handle, second))?.label).toMatch(/PR #1/);
+    expect(await previousRun(handle, second, "release")).toBeNull();
+  });
+});

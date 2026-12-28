@@ -153,7 +153,7 @@ export default function LandingPage() {
             <p className="text-[13px] font-medium text-brand-ink">CI</p>
             <h2 className="mt-2 text-2xl font-semibold tracking-tight sm:text-3xl">A failing check when agents get worse</h2>
             <p className="mt-4 text-[15px] leading-7 text-muted">
-              Add one step to your pipeline. Each pull request uploads its spec, runs the project's task suite, and compares the result with the previous run. The job summary lists every task that regressed, with a link to the trace.
+              Add one step to your pipeline. Each pull request uploads its spec, runs the project's task suite, and compares the result with the latest run on the target branch. The job summary lists every task that regressed, with a link to the trace.
             </p>
             <ul className="mt-5 space-y-2 text-sm text-muted">
               {["Pass-rate threshold per project", "--fail-on-regression for any task that went from pass to fail", "Identical specs are served from cache and use no quota"].map((item) => (

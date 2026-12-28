@@ -20,7 +20,9 @@ Options:
   --project <id>          Project id. Default: $APIPROOF_PROJECT.
   --label <text>          Run label shown in reports. Default: branch@sha in GitHub Actions.
   --threshold <0-100>     Fail below this pass rate. Default: the project's threshold.
-  --fail-on-regression    Fail if any task passed in the previous run and fails now.
+  --fail-on-regression    Fail if any task passed in the baseline run and fails now.
+  --baseline <ref>        Compare with the latest run labelled with this branch.
+                          Default: the PR target branch ($GITHUB_BASE_REF), else the previous run.
   --timeout <minutes>     Give up waiting after this long. Default: 20.
   --url <origin>          APIProof origin. Default: $APIPROOF_URL${DEFAULT_URL.startsWith("__") ? "" : ` or ${DEFAULT_URL}`}.
   --json                  Print the final result as JSON.
@@ -91,12 +93,13 @@ function defaultLabel() {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function waitFor(runId, timeoutMinutes) {
+async function waitFor(runId, timeoutMinutes, baseline) {
+  const query = baseline ? `?baseline=${encodeURIComponent(baseline)}` : "";
   const deadline = Date.now() + timeoutMinutes * 60_000;
   let last = "";
   let failures = 0;
   while (Date.now() < deadline) {
-    const { ok, status, body } = await api(`/api/v1/runs/${runId}`);
+    const { ok, status, body } = await api(`/api/v1/runs/${runId}${query}`);
     if (!ok) {
       if (status === 401 || status === 404) die(body.error || `HTTP ${status}`);
       failures += 1;
@@ -228,7 +231,9 @@ async function main() {
     die(`Unknown command "${command}". Run with --help.`);
   }
 
-  const run = await waitFor(runId, timeout);
+  const baseline = args.baseline || process.env.GITHUB_BASE_REF || process.env.CI_MERGE_REQUEST_TARGET_BRANCH_NAME || null;
+  if (baseline) console.log(dim(`Baseline: latest run on ${baseline}`));
+  const run = await waitFor(runId, timeout, baseline);
   const threshold = args.threshold != null ? Number(args.threshold) : run.threshold;
   const reasons = summarize(run, threshold, failOnRegression);
   if (args.json) console.log(JSON.stringify({ ...run, gate: { threshold, failOnRegression, passed: reasons.length === 0, reasons } }, null, 2));

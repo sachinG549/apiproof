@@ -77,7 +77,7 @@ export default function ApiDocPage() {
 }`}
       />
       <p>
-        <code>baseline</code> is the latest completed run of the same project before this one. <code>regressions</code> and <code>fixed</code> compare against it, matching results by task text and model.
+        <code>baseline</code> is the latest completed run of the same project before this one. Add <code>?baseline=main</code> to compare only with runs whose label is <code>main</code> or starts with <code>main · </code>. <code>regressions</code> and <code>fixed</code> compare against it, matching results by task text and model.
       </p>
 
       <h2>Limits</h2>
