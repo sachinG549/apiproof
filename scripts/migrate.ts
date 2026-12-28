@@ -1,36 +1,22 @@
-import { readFileSync, readdirSync } from "fs";
-import path from "path";
 import { neon } from "@neondatabase/serverless";
+import { runMigrations } from "../src/lib/db/client";
 
 async function main() {
   const databaseUrl = process.env.DATABASE_URL;
   if (!databaseUrl) {
-    console.error("DATABASE_URL is not set. Create a Neon project and put its connection string in the environment.");
+    console.error("DATABASE_URL is not set. Local development uses the embedded database and migrates itself on start.");
     process.exit(1);
   }
   const sql = neon(databaseUrl);
-  await sql`CREATE TABLE IF NOT EXISTS schema_migrations (id text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())`;
-  const dir = path.join(process.cwd(), "drizzle");
-  const files = readdirSync(dir)
-    .filter((file) => file.endsWith(".sql"))
-    .sort();
-  for (const file of files) {
-    const applied = await sql`SELECT id FROM schema_migrations WHERE id = ${file}`;
-    if (applied.length) {
-      console.log(`skip ${file}`);
-      continue;
-    }
-    const text = readFileSync(path.join(dir, file), "utf8");
-    const statements = text
-      .split("--> statement-breakpoint")
-      .map((statement) => statement.trim())
-      .filter(Boolean);
-    for (const statement of statements) {
-      await sql.query(statement);
-    }
-    await sql`INSERT INTO schema_migrations (id) VALUES (${file})`;
-    console.log(`applied ${file}`);
-  }
+  await runMigrations(
+    {
+      exec: async (statement) => {
+        await sql.query(statement);
+      },
+      query: async (text, params) => (await sql.query(text, params)) as Record<string, unknown>[],
+    },
+    (line) => console.log(line),
+  );
   console.log("migrations complete");
 }
 

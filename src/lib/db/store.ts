@@ -1,8 +1,12 @@
-import type { StepRecord, Suggestion } from "@/lib/types";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { getDb, type DbHandle } from "@/lib/db/client";
+import * as schema from "@/lib/db/schema";
+import type { LintFinding, StepRecord, Suggestion } from "@/lib/types";
 
 export type RunStatus = "pending" | "running" | "complete" | "error";
 export type ResultStatus = "pending" | "running" | "done" | "error";
 export type ProviderMode = "live" | "stub" | "partial";
+export type RunTrigger = "web" | "api" | "ci";
 
 export type RunRecord = {
   id: string;
@@ -22,6 +26,14 @@ export type RunRecord = {
   notice: string | null;
   providerMode: ProviderMode;
   error: string | null;
+  workspaceId: string | null;
+  projectId: string | null;
+  createdBy: string | null;
+  trigger: RunTrigger;
+  label: string | null;
+  shareToken: string | null;
+  lint: LintFinding[] | null;
+  completedAt: string | null;
 };
 
 export type ResultRecord = {
@@ -46,147 +58,214 @@ export type ResultRecord = {
   startedAt: string | null;
 };
 
-export type FeedbackRecord = {
-  id: string;
-  runId: string;
-  useful: boolean;
-  comment: string | null;
-  createdAt: string;
-};
-
-export type StatsSnapshot = {
-  runs: number;
-  liveRuns: number;
-  uniqueSpecs: number;
-  feedbackCount: number;
-  usefulCount: number;
-  storage: "memory" | "postgres";
-};
-
-export type GalleryLink = { slug: string; runId: string; updatedAt: string };
-
 export interface Store {
-  kind: "memory" | "postgres";
+  handle: DbHandle;
   createRun(run: RunRecord, results: ResultRecord[]): Promise<void>;
   getRun(id: string): Promise<RunRecord | null>;
   findCached(cacheKey: string): Promise<RunRecord | null>;
-  listByCachePrefix(prefix: string): Promise<RunRecord[]>;
   listResults(runId: string): Promise<ResultRecord[]>;
   claimNext(runId: string, modelId?: string): Promise<ResultRecord | null>;
   reclaimStale(runId: string, olderThanMs: number): Promise<void>;
   saveResult(id: string, patch: Partial<ResultRecord>): Promise<void>;
   markRun(id: string, status: RunStatus, error?: string | null): Promise<void>;
-  addFeedback(entry: FeedbackRecord): Promise<void>;
-  stats(): Promise<StatsSnapshot>;
   bumpRate(key: string, day: string): Promise<number>;
-  upsertGallery(slug: string, runId: string): Promise<void>;
-  listGallery(): Promise<GalleryLink[]>;
 }
 
-type MemoryState = {
-  runs: Map<string, RunRecord>;
-  results: Map<string, ResultRecord>;
-  feedback: FeedbackRecord[];
-  rates: Map<string, number>;
-  gallery: Map<string, GalleryLink>;
-};
+export async function getStore(): Promise<Store> {
+  return createStore(await getDb());
+}
 
-export function createMemoryStore(): Store {
-  const state: MemoryState = {
-    runs: new Map(),
-    results: new Map(),
-    feedback: [],
-    rates: new Map(),
-    gallery: new Map(),
-  };
-
+export function createStore(handle: DbHandle): Store {
+  const { db } = handle;
   return {
-    kind: "memory",
+    handle,
     async createRun(run, results) {
-      state.runs.set(run.id, run);
-      for (const result of results) state.results.set(result.id, result);
+      await db.insert(schema.runs).values({
+        ...run,
+        createdAt: new Date(run.createdAt),
+        completedAt: run.completedAt ? new Date(run.completedAt) : null,
+      });
+      if (results.length) {
+        await db.insert(schema.taskResults).values(
+          results.map((result) => ({ ...result, startedAt: result.startedAt ? new Date(result.startedAt) : null })),
+        );
+      }
     },
     async getRun(id) {
-      return state.runs.get(id) || null;
+      const rows = await db.select().from(schema.runs).where(eq(schema.runs.id, id)).limit(1);
+      return rows[0] ? mapRun(rows[0]) : null;
     },
     async findCached(cacheKey) {
-      for (const run of state.runs.values()) {
-        if (run.cacheKey === cacheKey && run.status === "complete") return run;
-      }
-      return null;
-    },
-    async listByCachePrefix(prefix) {
-      return [...state.runs.values()]
-        .filter((run) => run.cacheKey.startsWith(prefix))
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const rows = await db
+        .select()
+        .from(schema.runs)
+        .where(and(eq(schema.runs.cacheKey, cacheKey), eq(schema.runs.status, "complete")))
+        .orderBy(asc(schema.runs.createdAt))
+        .limit(1);
+      return rows[0] ? mapRun(rows[0]) : null;
     },
     async listResults(runId) {
-      return [...state.results.values()]
-        .filter((result) => result.runId === runId)
-        .sort((a, b) => a.taskIndex - b.taskIndex || a.modelId.localeCompare(b.modelId));
+      const rows = await db.select().from(schema.taskResults).where(eq(schema.taskResults.runId, runId));
+      return rows.map(mapResult).sort((a, b) => a.taskIndex - b.taskIndex || a.modelId.localeCompare(b.modelId));
     },
     async claimNext(runId, modelId) {
-      const result = [...state.results.values()]
-        .filter((item) => item.runId === runId && item.status === "pending" && (!modelId || item.modelId === modelId))
-        .sort((a, b) => a.taskIndex - b.taskIndex || a.modelId.localeCompare(b.modelId))[0];
-      if (!result) return null;
-      result.status = "running";
-      result.startedAt = new Date().toISOString();
-      return result;
+      const rows = await handle.rows(sql`
+        WITH next AS (
+          SELECT id FROM task_results
+          WHERE run_id = ${runId}
+            AND status = 'pending'
+            AND (${modelId ?? null}::text IS NULL OR model_id = ${modelId ?? null}::text)
+          ORDER BY task_index, model_id
+          LIMIT 1
+          FOR UPDATE SKIP LOCKED
+        )
+        UPDATE task_results AS t
+        SET status = 'running', started_at = NOW()
+        FROM next
+        WHERE t.id = next.id
+        RETURNING t.*
+      `);
+      return rows[0] ? mapResultRow(rows[0]) : null;
     },
     async reclaimStale(runId, olderThanMs) {
-      const cutoff = Date.now() - olderThanMs;
-      for (const result of state.results.values()) {
-        if (result.runId !== runId || result.status !== "running" || !result.startedAt) continue;
-        if (Date.parse(result.startedAt) < cutoff) {
-          result.status = "pending";
-          result.startedAt = null;
-        }
-      }
+      await handle.rows(sql`
+        UPDATE task_results
+        SET status = 'pending', started_at = NULL
+        WHERE run_id = ${runId}
+          AND status = 'running'
+          AND started_at IS NOT NULL
+          AND EXTRACT(EPOCH FROM (NOW() - started_at)) * 1000 > ${olderThanMs}
+        RETURNING id
+      `);
     },
     async saveResult(id, patch) {
-      const current = state.results.get(id);
-      if (!current) return;
-      state.results.set(id, { ...current, ...patch, id: current.id, runId: current.runId });
+      await db
+        .update(schema.taskResults)
+        .set({
+          modelLabel: patch.modelLabel,
+          status: patch.status,
+          passed: patch.passed,
+          failureMode: patch.failureMode,
+          explanation: patch.explanation,
+          suggestion: patch.suggestion,
+          steps: patch.steps,
+          latencyMs: patch.latencyMs,
+          promptTokens: patch.promptTokens,
+          completionTokens: patch.completionTokens,
+          checkSource: patch.checkSource,
+          usedFallback: patch.usedFallback,
+          error: patch.error,
+        })
+        .where(eq(schema.taskResults.id, id));
     },
     async markRun(id, status, error) {
-      const run = state.runs.get(id);
-      if (!run) return;
-      run.status = status;
-      if (error !== undefined) run.error = error;
-    },
-    async addFeedback(entry) {
-      state.feedback.push(entry);
-    },
-    async stats() {
-      const runs = [...state.runs.values()];
-      return {
-        runs: runs.length,
-        liveRuns: runs.filter((run) => run.providerMode === "live").length,
-        uniqueSpecs: new Set(runs.map((run) => run.specHash)).size,
-        feedbackCount: state.feedback.length,
-        usefulCount: state.feedback.filter((item) => item.useful).length,
-        storage: "memory",
-      };
+      const done = status === "complete" || status === "error";
+      await db
+        .update(schema.runs)
+        .set({ status, ...(error !== undefined ? { error } : {}), ...(done ? { completedAt: new Date() } : {}) })
+        .where(eq(schema.runs.id, id));
     },
     async bumpRate(key, day) {
-      const id = `${key}|${day}`;
-      const next = (state.rates.get(id) || 0) + 1;
-      state.rates.set(id, next);
-      return next;
-    },
-    async upsertGallery(slug, runId) {
-      state.gallery.set(slug, { slug, runId, updatedAt: new Date().toISOString() });
-    },
-    async listGallery() {
-      return [...state.gallery.values()];
+      const rows = await handle.rows<{ count: number }>(sql`
+        INSERT INTO rate_buckets (bucket_key, day, count)
+        VALUES (${key}, ${day}, 1)
+        ON CONFLICT (bucket_key, day)
+        DO UPDATE SET count = rate_buckets.count + 1
+        RETURNING count
+      `);
+      return Number(rows[0]?.count || 0);
     },
   };
 }
 
-const globalStore = globalThis as typeof globalThis & { __apiproofMemory?: Store };
+export function mapRun(row: typeof schema.runs.$inferSelect): RunRecord {
+  return {
+    id: row.id,
+    createdAt: toIso(row.createdAt),
+    specHash: row.specHash,
+    specTitle: row.specTitle,
+    specVersion: row.specVersion,
+    openapi: row.openapi,
+    operationCount: row.operationCount,
+    trimmed: row.trimmed,
+    trimNote: row.trimNote,
+    specJson: row.specJson,
+    tasks: row.tasks,
+    status: row.status as RunStatus,
+    cacheKey: row.cacheKey,
+    ipHash: row.ipHash,
+    notice: row.notice,
+    providerMode: row.providerMode as ProviderMode,
+    error: row.error,
+    workspaceId: row.workspaceId,
+    projectId: row.projectId,
+    createdBy: row.createdBy,
+    trigger: (row.trigger as RunTrigger) || "web",
+    label: row.label,
+    shareToken: row.shareToken,
+    lint: row.lint ?? null,
+    completedAt: row.completedAt ? toIso(row.completedAt) : null,
+  };
+}
 
-export function getMemoryStore(): Store {
-  if (!globalStore.__apiproofMemory) globalStore.__apiproofMemory = createMemoryStore();
-  return globalStore.__apiproofMemory;
+function mapResult(row: typeof schema.taskResults.$inferSelect): ResultRecord {
+  return {
+    id: row.id,
+    runId: row.runId,
+    modelId: row.modelId,
+    modelLabel: row.modelLabel,
+    taskIndex: row.taskIndex,
+    taskText: row.taskText,
+    status: row.status as ResultStatus,
+    passed: row.passed,
+    failureMode: row.failureMode,
+    explanation: row.explanation,
+    suggestion: row.suggestion ?? null,
+    steps: row.steps || [],
+    latencyMs: row.latencyMs,
+    promptTokens: row.promptTokens,
+    completionTokens: row.completionTokens,
+    checkSource: row.checkSource,
+    usedFallback: row.usedFallback,
+    error: row.error,
+    startedAt: row.startedAt ? toIso(row.startedAt) : null,
+  };
+}
+
+function mapResultRow(row: Record<string, unknown>): ResultRecord {
+  return {
+    id: String(row.id),
+    runId: String(row.run_id),
+    modelId: String(row.model_id),
+    modelLabel: String(row.model_label),
+    taskIndex: Number(row.task_index),
+    taskText: String(row.task_text),
+    status: String(row.status) as ResultStatus,
+    passed: row.passed == null ? null : Boolean(row.passed),
+    failureMode: row.failure_mode == null ? null : String(row.failure_mode),
+    explanation: row.explanation == null ? null : String(row.explanation),
+    suggestion: (parseJson(row.suggestion) as Suggestion | null) ?? null,
+    steps: (parseJson(row.steps) as StepRecord[]) || [],
+    latencyMs: row.latency_ms == null ? null : Number(row.latency_ms),
+    promptTokens: row.prompt_tokens == null ? null : Number(row.prompt_tokens),
+    completionTokens: row.completion_tokens == null ? null : Number(row.completion_tokens),
+    checkSource: row.check_source == null ? null : String(row.check_source),
+    usedFallback: Boolean(row.used_fallback),
+    error: row.error == null ? null : String(row.error),
+    startedAt: row.started_at ? toIso(row.started_at) : null,
+  };
+}
+
+function parseJson(value: unknown): unknown {
+  if (typeof value !== "string") return value;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return value;
+  }
+}
+
+export function toIso(value: unknown): string {
+  if (value instanceof Date) return value.toISOString();
+  return new Date(String(value)).toISOString();
 }

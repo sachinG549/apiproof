@@ -1,0 +1,39 @@
+name: APIProof agent regression tests
+description: Run a project's agent task suite against your OpenAPI spec and fail on regressions.
+branding:
+  icon: check-circle
+  color: purple
+inputs:
+  token:
+    description: Workspace CI token (apf_…). Store it as a secret.
+    required: true
+  project:
+    description: APIProof project id.
+    required: true
+  spec:
+    description: Path to the OpenAPI document. Omit to use the project's saved spec or spec URL.
+    required: false
+  url:
+    description: APIProof origin, for example https://apiproof.example.com.
+    required: true
+  threshold:
+    description: Minimum pass rate (0-100). Defaults to the project's threshold.
+    required: false
+  fail-on-regression:
+    description: Fail when a task that passed in the previous run fails now.
+    required: false
+    default: "true"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        APIPROOF_TOKEN: ${{ inputs.token }}
+        APIPROOF_PROJECT: ${{ inputs.project }}
+        APIPROOF_URL: ${{ inputs.url }}
+      run: |
+        args=(run)
+        [ -n "${{ inputs.spec }}" ] && args+=(--spec "${{ inputs.spec }}")
+        [ -n "${{ inputs.threshold }}" ] && args+=(--threshold "${{ inputs.threshold }}")
+        [ "${{ inputs.fail-on-regression }}" = "true" ] && args+=(--fail-on-regression)
+        node "${{ github.action_path }}/cli/apiproof.mjs" "${args[@]}"

@@ -63,9 +63,13 @@ export function hashIp(ip: string, salt: string): string {
 }
 
 export function clientIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
+  return clientIpFromHeaders(request.headers);
+}
+
+export function clientIpFromHeaders(headers: Headers): string {
+  const forwarded = headers.get("x-forwarded-for");
   if (forwarded) return forwarded.split(",")[0]?.trim() || "local";
-  return request.headers.get("x-real-ip") || "local";
+  return headers.get("x-real-ip") || "local";
 }
 
 export function deepContains(value: unknown, needle: string): boolean {

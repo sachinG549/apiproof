@@ -1,54 +1,45 @@
 # APIProof
 
-Can an AI agent actually complete a task with your API?
+**Regression tests for how AI agents use your API.**
 
-**Live demo:** [https://apiproof-xi.vercel.app](https://apiproof-xi.vercel.app)
+APIProof gives your OpenAPI operations to Claude, GPT, Gemini and Groq-hosted models as tools and has them complete multi-step tasks against a stateful mock of your API. It scores each attempt from the call log, names the operation that caused each failure and the spec change most likely to fix it, and fails your CI when a spec change makes agents worse.
 
-Static linters score how an OpenAPI document looks. APIProof measures whether an agent can finish a job. You give it a spec and a handful of tasks in plain language. It builds a stateful mock from the spec, hands the operations to a model as tools, and writes down what happened: pass or fail, the trace, and a spec change a person can make. It never calls the real API, and it never edits the spec.
+- **Behavioral, not a linter.** Agent-readiness scores count missing descriptions. APIProof checks whether agents actually finished the job: the right operations, success statuses, literals from the task, and ids carried between calls.
+- **Regression-first.** Each project keeps its run history. Every run is compared with the previous one, task by task and model by model.
+- **CI-native.** A REST API, workspace tokens, and a zero-dependency CLI that writes a GitHub job summary and exits non-zero on regressions.
+- **Private by default.** Workspaces, encrypted bring-your-own model keys, and revocable share links.
 
-![APIProof landing page](docs/landing.png)
-
-The screenshot above is a capture of the local UI. A short GIF of a full run is still to be recorded before a public post.
+See [docs/POSTMORTEM.md](docs/POSTMORTEM.md) for why v1 looks the way it does.
 
 ## How a run works
 
 ```mermaid
-flowchart TD
-  A[Paste, upload, or fetch an OpenAPI spec] --> B[Validate. Convert Swagger 2.0. Trim if it is huge]
-  B --> C[Tasks you write, or suggestions you can edit]
-  C --> D[Stateful mock for this run]
-  C --> E[Groq and Gemini, or whichever key is set]
-  E --> F[Tool calls against the mock]
-  F --> G[Deterministic check, or a judge that must quote the log]
-  G --> H[Report: pass rate, trace, failure mode, spec fix]
+flowchart LR
+  A[Spec: upload, paste or URL] --> B[Parse · convert Swagger 2 · trim to 40 relevant ops]
+  B --> C[Stateful mock per attempt]
+  B --> S[Static checks]
+  T[Task suite] --> D
+  C --> D[Each model calls operations as tools]
+  D --> E[Grade from the call log, or a judge that must cite it]
+  E --> F[Report · fixes · compare with previous run · CI gate]
 ```
 
-1. The spec is parsed. OpenAPI 3.x is required. A document with `swagger: "2.0"` is converted. Private URLs are refused.
-2. You add 3 to 10 tasks, or ask for suggestions. Suggestions from a model are editable. With no model key, suggestions come from the operations themselves.
-3. For each task, each model gets the operations as tools. The mock keeps what POST creates, returns it from GET, and rejects a call that skips a required credential or a required field.
-4. A confident task is graded from the call log: right operations, success statuses, literals from the sentence, and ids copied out of earlier responses. A vague task goes to a judge that has to cite a line from that log. A pass without a matching quote is thrown out.
-5. The report is a link. Feedback is a yes or no, plus an optional comment.
+Runs are chunked. Each `advance` request scores one pending task per model. In the browser, the report page polls it. In CI, `GET /api/v1/runs/:id` advances the run as it's polled. Claims use `FOR UPDATE SKIP LOCKED`, so concurrent pollers are safe and every request stays inside a serverless time limit.
 
-Runs are chunked. The browser starts a run, then polls an advance endpoint that scores one pending task per model. That stays inside a Vercel Hobby function limit instead of holding one request open for the whole comparison.
+## Product surface
 
-## What was cut, on purpose
+| Area | Routes |
+| --- | --- |
+| Marketing | `/`, `/pricing`, `/docs/*`, `/contact`, `/privacy`, `/terms` |
+| Auth | `/signup`, `/login`, `/forgot-password`, `/reset-password`, GitHub OAuth (optional) |
+| App | `/dashboard`, `/projects/new`, `/projects/:id`, `/projects/:id/edit`, `/projects/:id/runs/:runId`, `/projects/:id/compare` |
+| Settings | `/settings` (account), `/settings/workspace` (plan and usage), `/settings/keys` (model keys), `/settings/tokens` (CI tokens) |
+| Sharing | `/share/:token` (read-only report), `/r/:id` (pre-account public links keep working) |
+| Admin | `/admin`, for addresses in `ADMIN_EMAILS`: usage, plan changes, contact inbox |
+| API | `/api/v1/projects`, `POST /api/v1/projects/:id/runs`, `GET /api/v1/runs/:id` |
+| CLI | `/cli/apiproof.mjs`, served with the deployment's origin built in. Source: [`cli/apiproof.mjs`](cli/apiproof.mjs). Composite action: [`action.yml`](action.yml) |
 
-- No calls to third-party APIs. v1 is a mock.
-- No accounts.
-- No automatic spec edits. The suggestion names a method and a path. A human decides.
-- Two providers. If one key is missing, the run says so and continues with the other. If both are missing in local development, a labeled stub agent previews the flow. That stub is not a measurement, and the gallery seed refuses to store it.
-- Specs are capped (default 40 operations) so a run fits in context and in a short request.
-- Webhooks and multi-step server jobs are out. The mock answers immediately.
-
-Razorpay does not publish an official OpenAPI file at a stable URL. The gallery uses a small public community document for orders and payments, and the card says so. The other gallery specs are trimmed from official public documents: Petstore, GitHub REST, Stripe, OpenAI, Twilio, Spotify, DigitalOcean, and Slack.
-
-## Metrics
-
-`/stats` shows runs, unique specs, feedback responses, and the share marked useful. Live model runs are counted apart from stub previews. There is no user count in this repo. Do not add one until it is real.
-
-Set `ADMIN_TOKEN` to require `?token=` on that page. Comments are stored and are not listed on the page.
-
-## Local setup
+## Local development
 
 ```bash
 npm install
@@ -56,77 +47,40 @@ cp .env.example .env.local
 npm run dev
 ```
 
-Open http://localhost:3000 and choose **Try Petstore**. Without `GROQ_API_KEY` and `GEMINI_API_KEY`, the run uses the stub agent and the report says so. With a key, the same button calls that provider.
-
-Without `DATABASE_URL`, runs live in memory for the life of the dev server. Set the Neon URL when you want links to survive a restart.
+No external services are needed. Without `DATABASE_URL`, an embedded Postgres (PGlite) is created in `.data/` and migrated automatically. Without email configured, reset links appear on screen. To try runs without a model key, set `ALLOW_STUB_LLM=1`. A scripted agent then runs the tasks, and every report says so. Add a real key (shared in `.env.local`, or per workspace under Settings → Model keys) to measure real models.
 
 ```bash
 npm run lint
 npm run typecheck
-npm test
+npm test        # 46 tests on an in-memory Postgres; no model calls
 npm run build
 ```
 
-`npm test` includes the mock, the parser, the success checks, and one end-to-end Petstore run with a scripted model. It does not call Groq or Gemini.
+## Deploy (Vercel + Neon)
 
-## Free deploy
+1. Create a Neon database and copy the pooled connection string into `DATABASE_URL`.
+2. Run the migrations: `DATABASE_URL=… npm run db:migrate`. This is additive over v0 databases: existing runs are kept and stay reachable at `/r/:id`.
+3. In Vercel, import the repository and set `DATABASE_URL`, `NEXT_PUBLIC_SITE_URL`, `APP_SECRET`, at least one model key, `RESEND_API_KEY` with `EMAIL_FROM`, and `ADMIN_EMAILS`. GitHub OAuth is optional.
+4. Deploy. Production refuses to start without `DATABASE_URL`, and model keys can't be saved without `APP_SECRET`.
 
-1. Create a project on [Neon](https://neon.tech) (free). Copy the pooled connection string. That is `DATABASE_URL`.
-2. Create an API key at [console.groq.com](https://console.groq.com). That is `GROQ_API_KEY`. The default model is `openai/gpt-oss-120b`, falling back to `openai/gpt-oss-20b` after repeated 429s.
-3. Create an API key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). That is `GEMINI_API_KEY`. The default model is `gemini-3.5-flash-lite`, falling back to `gemini-3.8-flash`. `gemini-2.0-flash` is retired and `gemini-2.5-flash` is deprecated. Flash-Lite thinks at `MINIMAL`. Gemini 3.8 Flash defaults to `MEDIUM` and does not accept `MINIMAL`, so APIProof sends `LOW` for it. That is what keeps a tool-calling task inside the 40 second budget. A 503 or a retired model id is retried, then the fallback model is tried. Each model call has its own `STEP_TIMEOUT_MS`, separate from the whole-task budget.
-4. Import this repo in Vercel (Hobby is enough). Set the env vars from [.env.example](.env.example). Set `NEXT_PUBLIC_SITE_URL` to the deployed origin so Open Graph links resolve. Do not set `ALLOW_STUB_LLM`.
-5. Deploy.
-6. Run migrations against Neon from your machine:
+## Plans
 
-   ```bash
-   DATABASE_URL="postgres://…" npm run db:migrate
-   ```
+Limits live in `src/lib/config.ts` (overridable with `FREE_MONTHLY_RUNS` and `TEAM_MONTHLY_RUNS`). The pricing page and the enforcement read the same values. There's no self-serve checkout: Team and Enterprise route to the contact form, and an admin sets the workspace plan in `/admin`.
 
-7. Seed the gallery from the deployed app. The server uses its own `DATABASE_URL`, `GROQ_API_KEY`, and `GEMINI_API_KEY`. `ADMIN_TOKEN` must be set. Each call scores one task per model, so a full gallery is many short requests instead of one long one. This spends real quota and writes real pass rates.
+## Layout
 
-   ```bash
-   session="$(date -u +%Y%m%dT%H%M%SZ)"
-   while true; do
-     body="$(curl -sf -X POST "$NEXT_PUBLIC_SITE_URL/api/admin/gallery/seed" \
-       -H "authorization: Bearer $ADMIN_TOKEN" \
-       -H "content-type: application/json" \
-       -d "{\"session\":\"$session\"}")"
-     echo "$body"
-     echo "$body" | jq -e '.done == true' >/dev/null && break
-   done
-   ```
-
-   `npm run gallery:seed` still works on a machine that has `DATABASE_URL` and a model key. It calls the same chunked function.
-
-8. In the GitHub repo settings, add Actions secrets `APIPROOF_URL` (the deployed origin, no trailing path) and `ADMIN_TOKEN` (the same value as on Vercel). The workflow `.github/workflows/gallery.yml` re-runs the seed every Monday by calling the endpoint. It does not need database or model secrets. Until those two secrets exist, the workflow fails on purpose rather than inventing scores. The gallery page shows “Not run yet” until a seed finishes.
-
-Refresh the vendored spec snapshots, without calling a model, with `npm run gallery:fetch`.
-
-## Environment
-
-| Name | Purpose |
-| --- | --- |
-| `DATABASE_URL` | Neon Postgres connection string |
-| `GROQ_API_KEY` | Groq key. Optional only for a local stub preview |
-| `GEMINI_API_KEY` | Gemini key. Same as above |
-| `GROQ_MODEL` | Default `openai/gpt-oss-120b` |
-| `GROQ_FALLBACK_MODEL` | Default `openai/gpt-oss-20b` |
-| `GEMINI_MODEL` | Default `gemini-3.5-flash-lite` |
-| `GEMINI_FALLBACK_MODEL` | Default `gemini-3.8-flash` |
-| `GEMINI_THINKING_LEVEL` | Optional. Unset uses `MINIMAL` on Flash-Lite and `LOW` on Gemini 3.8 Flash |
-| `STEP_TIMEOUT_MS` | Default 18000. One model call, including retry and fallback |
-| `RATE_LIMIT_PER_IP_DAILY` | Default 8 new runs per IP per day |
-| `RATE_LIMIT_GLOBAL_DAILY` | Default 200 new runs per day |
-| `RATE_LIMIT_SALT` | Salt for the hashed IP |
-| `MAX_SPEC_BYTES` | Default 1500000 |
-| `MAX_OPERATIONS` | Default 40 |
-| `MAX_AGENT_STEPS` | Default 6 tool rounds per task |
-| `TASK_TIMEOUT_MS` | Default 40000. Checked between model calls, not as one abort for the whole task |
-| `ADMIN_TOKEN` | Locks `/stats` when set, and is required for `POST /api/admin/gallery/seed` |
-| `NEXT_PUBLIC_SITE_URL` | Public origin |
-| `ALLOW_STUB_LLM` | Leave unset. `1` forces the stub even when keys exist |
-
-A repeat of the same trimmed spec, tasks, and models returns the earlier report and does not count against the daily cap.
+```
+src/lib/spec      parse, Swagger 2 conversion, SSRF-safe fetch, trimming
+src/lib/mock      stateful mock API
+src/lib/agent     agent loop, providers (Claude via @anthropic-ai/sdk, OpenAI, Gemini, Groq), tool shaping
+src/lib/checks    deterministic grading, evidence-checked judge, fix suggestions
+src/lib/lint      static checks
+src/lib/runs      run lifecycle, comparison, access, API view
+src/lib/auth      scrypt passwords, DB sessions, reset tokens, AES-GCM secrets
+src/lib/db        Drizzle schema, Neon and PGlite clients, migration runner
+src/app           marketing, auth, app, settings, admin, API routes
+cli/              zero-dependency CLI
+```
 
 ## License
 

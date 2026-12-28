@@ -1,7 +1,7 @@
 import { readFileSync, readdirSync } from "fs";
 import path from "path";
 import { describe, expect, it } from "vitest";
-import { GALLERY_SOURCES } from "@/lib/gallery/sources";
+import { TEMPLATES } from "@/lib/templates/sources";
 import { parseSpec } from "@/lib/spec/parse";
 import { UserError } from "@/lib/errors";
 
@@ -70,11 +70,11 @@ paths:
     expect(() => parseSpec("openapi: 3.0.3\ninfo: { title: x, version: '1' }\npaths: {}")).toThrow(/No paths/);
   });
 
-  it("parses every vendored gallery snapshot", () => {
-    const dir = path.join(process.cwd(), "src/data/gallery");
+  it("parses every vendored template snapshot", () => {
+    const dir = path.join(process.cwd(), "src/data/templates");
     const files = readdirSync(dir).filter((file) => file.endsWith(".json"));
-    expect(files.length).toBe(GALLERY_SOURCES.length);
-    for (const source of GALLERY_SOURCES) {
+    expect(files.length).toBe(TEMPLATES.length);
+    for (const source of TEMPLATES) {
       const spec = parseSpec(readFileSync(path.join(dir, `${source.slug}.json`), "utf8"));
       expect(spec.operations.length, source.slug).toBeGreaterThan(0);
       expect(source.tasks.length).toBeGreaterThanOrEqual(3);
